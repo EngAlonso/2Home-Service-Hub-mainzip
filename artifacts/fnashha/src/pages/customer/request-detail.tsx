@@ -30,8 +30,8 @@ export default function CustomerRequestDetail({ id }: { id: string }) {
   });
 
   const { data: offers = [] } = useListOffers(
-    { requestId: reqId } as any,
-    { query: { enabled: !!reqId, queryKey: getListOffersQueryKey({ requestId: reqId } as any) } }
+    reqId,
+    { query: { enabled: !!reqId, refetchInterval: 20_000, queryKey: getListOffersQueryKey(reqId) } }
   );
 
   const selectMutation = useSelectOffer();

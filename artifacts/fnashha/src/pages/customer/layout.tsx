@@ -1,28 +1,35 @@
 import { Link, useLocation } from "wouter";
 import { useAuth } from "@/contexts/auth-context";
-import { useLogout } from "@workspace/api-client-react";
+import { useLogout, useListNotifications, getListNotificationsQueryKey } from "@workspace/api-client-react";
 import { LayoutDashboard, ClipboardList, PlusCircle, User, HeadphonesIcon, LogOut, Wrench } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { Button } from "@/components/ui/button";
 import NotificationBell from "@/components/notification-bell";
-
-const navItems = [
-  { href: "/customer", icon: LayoutDashboard, label: "الرئيسية" },
-  { href: "/customer/requests", icon: ClipboardList, label: "طلباتي" },
-  { href: "/customer/requests/new", icon: PlusCircle, label: "طلب جديد" },
-  { href: "/customer/profile", icon: User, label: "الملف الشخصي" },
-  { href: "/customer/support", icon: HeadphonesIcon, label: "الدعم" },
-];
 
 export default function CustomerLayout({ children }: { children: React.ReactNode }) {
   const { currentUser, logout } = useAuth();
   const [location] = useLocation();
   const logoutMutation = useLogout();
 
+  // Unread counts for nav badges
+  const { data: notifications = [] } = useListNotifications(
+    {},
+    { query: { refetchInterval: 20_000, queryKey: getListNotificationsQueryKey() } }
+  );
+  const notifs = notifications as any[];
+  const newOfferCount = notifs.filter((n) => !n.isRead && n.type === "new_offer").length;
+
   const handleLogout = () => {
     logoutMutation.mutate(undefined as any);
     logout();
   };
+
+  const navItems = [
+    { href: "/customer",              icon: LayoutDashboard, label: "الرئيسية" },
+    { href: "/customer/requests",     icon: ClipboardList,   label: "طلباتي",        badge: newOfferCount },
+    { href: "/customer/requests/new", icon: PlusCircle,      label: "طلب جديد" },
+    { href: "/customer/profile",      icon: User,            label: "الملف الشخصي" },
+    { href: "/customer/support",      icon: HeadphonesIcon,  label: "الدعم" },
+  ];
 
   return (
     <div className="min-h-screen flex bg-background" dir="rtl">
@@ -58,7 +65,7 @@ export default function CustomerLayout({ children }: { children: React.ReactNode
         {/* Nav */}
         <nav className="flex-1 p-3 overflow-y-auto">
           <ul className="space-y-1">
-            {navItems.map(({ href, icon: Icon, label }) => {
+            {navItems.map(({ href, icon: Icon, label, badge }) => {
               const isActive = location === href;
               return (
                 <li key={href}>
@@ -70,7 +77,12 @@ export default function CustomerLayout({ children }: { children: React.ReactNode
                         : "text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
                     )} data-testid={`nav-${href.replace(/\//g, "-")}`}>
                       <Icon className="w-5 h-5 flex-shrink-0" />
-                      {label}
+                      <span className="flex-1">{label}</span>
+                      {badge != null && badge > 0 && (
+                        <span className="min-w-[20px] h-5 bg-destructive text-destructive-foreground text-[10px] font-bold rounded-full flex items-center justify-center px-1 leading-none">
+                          {badge > 99 ? "99+" : badge}
+                        </span>
+                      )}
                     </div>
                   </Link>
                 </li>
