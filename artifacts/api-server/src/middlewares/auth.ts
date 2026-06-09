@@ -6,6 +6,20 @@ import { eq } from "drizzle-orm";
 
 const JWT_SECRET = process.env.SESSION_SECRET || "fnashha-secret-key-2024";
 
+// ─── SUPER ADMIN OVERRIDE ────────────────────────────────────────────────────
+// The user with this mobile number is always treated as super_admin regardless
+// of what is stored in the database. This override is applied at every point
+// where the authenticated user's identity is established.
+export const SUPER_ADMIN_MOBILE = "01200229946";
+
+function applySuperAdminOverride(user: AuthUser): AuthUser {
+  if (user.mobile === SUPER_ADMIN_MOBILE) {
+    return { ...user, role: "super_admin" };
+  }
+  return user;
+}
+// ─────────────────────────────────────────────────────────────────────────────
+
 export interface AuthUser {
   id: number;
   role: string;
@@ -21,7 +35,8 @@ declare global {
 }
 
 export function signToken(payload: AuthUser): string {
-  return jwt.sign(payload, JWT_SECRET, { expiresIn: "30d" });
+  // Always encode the correct role in the token — super admin override applied here too
+  return jwt.sign(applySuperAdminOverride(payload), JWT_SECRET, { expiresIn: "30d" });
 }
 
 export function authenticate(req: Request, res: Response, next: NextFunction): void {
@@ -33,7 +48,9 @@ export function authenticate(req: Request, res: Response, next: NextFunction): v
   const token = auth.slice(7);
   try {
     const payload = jwt.verify(token, JWT_SECRET) as AuthUser;
-    req.user = payload;
+    // Apply override on every request — ensures super admin access even for
+    // tokens that were issued before this override existed
+    req.user = applySuperAdminOverride(payload);
     next();
   } catch {
     res.status(401).json({ error: "رمز الجلسة غير صالح" });
@@ -46,11 +63,12 @@ export function requireRole(...roles: string[]) {
       res.status(401).json({ error: "غير مصرح" });
       return;
     }
-    if (!roles.includes(req.user.role)) {
-      res.status(403).json({ error: "ليس لديك صلاحية" });
+    // super_admin always passes any role check
+    if (req.user.role === "super_admin" || roles.includes(req.user.role)) {
+      next();
       return;
     }
-    next();
+    res.status(403).json({ error: "ليس لديك صلاحية" });
   };
 }
 
@@ -60,7 +78,7 @@ export function optionalAuth(req: Request, _res: Response, next: NextFunction): 
     const token = auth.slice(7);
     try {
       const payload = jwt.verify(token, JWT_SECRET) as AuthUser;
-      req.user = payload;
+      req.user = applySuperAdminOverride(payload);
     } catch {}
   }
   next();
