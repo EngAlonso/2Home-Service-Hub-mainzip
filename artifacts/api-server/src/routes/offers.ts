@@ -5,7 +5,7 @@ import {
   technicianProfilesTable, commissionsTable, pointTransactionsTable,
   notificationsTable, ratingsTable,
 } from "@workspace/db";
-import { eq, and, avg, count, desc } from "drizzle-orm";
+import { eq, and, avg, count, desc, ne } from "drizzle-orm";
 import { authenticate } from "../middlewares/auth";
 
 const router = Router();
@@ -58,6 +58,18 @@ router.post("/requests/:requestId/offers", authenticate, async (req, res) => {
       return res.status(403).json({ error: "الفنيون فقط يمكنهم تقديم عروض" });
     }
 
+    // Only approved technicians can submit offers
+    const [profile] = await db
+      .select()
+      .from(technicianProfilesTable)
+      .where(eq(technicianProfilesTable.userId, req.user!.id))
+      .limit(1);
+
+    if (!profile) return res.status(404).json({ error: "الفني غير موجود" });
+    if (profile.approvalStatus !== "approved") {
+      return res.status(403).json({ error: "حسابك لم يتم الموافقة عليه بعد. لا يمكنك تقديم عروض حتى تتم مراجعة طلبك." });
+    }
+
     const requestId = parseInt(req.params["requestId"] as string);
     const { price, notes } = req.body;
     if (!price) return res.status(400).json({ error: "السعر مطلوب" });
@@ -70,19 +82,11 @@ router.post("/requests/:requestId/offers", authenticate, async (req, res) => {
       .limit(1);
     if (existing.length > 0) return res.status(400).json({ error: "لقد قدمت عرضاً لهذا الطلب مسبقاً" });
 
-    // Check points balance
-    const [profile] = await db
-      .select()
-      .from(technicianProfilesTable)
-      .where(eq(technicianProfilesTable.userId, req.user!.id))
-      .limit(1);
-
-    if (!profile) return res.status(404).json({ error: "الفني غير موجود" });
-
-    // Get commission for this request
+    // Get the request
     const [request] = await db.select().from(serviceRequestsTable).where(eq(serviceRequestsTable.id, requestId)).limit(1);
     if (!request) return res.status(404).json({ error: "الطلب غير موجود" });
 
+    // Get commission for this request
     const commissions = await db
       .select()
       .from(commissionsTable)
@@ -116,11 +120,11 @@ router.post("/requests/:requestId/offers", authenticate, async (req, res) => {
       .set({ status: "offers_received", updatedAt: new Date() })
       .where(eq(serviceRequestsTable.id, requestId));
 
-    // Notify customer
+    // Notify customer of new offer
     await db.insert(notificationsTable).values({
       userId: request.customerId,
-      title: "عرض جديد",
-      body: "تم تقديم عرض جديد على طلبك",
+      title: "عرض سعر جديد",
+      body: `قدّم فني عرض سعر جديد على طلبك بقيمة ${price} جنيه`,
       type: "new_offer",
       relatedId: requestId,
     });
@@ -151,6 +155,7 @@ router.patch("/requests/:requestId/offers/:offerId", authenticate, async (req, r
 });
 
 // POST /api/requests/:requestId/offers/:offerId/select
+// Client manually selects ONE offer — all other pending offers are auto-rejected
 router.post("/requests/:requestId/offers/:offerId/select", authenticate, async (req, res) => {
   try {
     if (req.user!.role !== "customer") return res.status(403).json({ error: "العملاء فقط يمكنهم اختيار الفني" });
@@ -164,11 +169,34 @@ router.post("/requests/:requestId/offers/:offerId/select", authenticate, async (
 
     const [offer] = await db.select().from(offersTable).where(eq(offersTable.id, offerId)).limit(1);
     if (!offer) return res.status(404).json({ error: "العرض غير موجود" });
+    if (offer.requestId !== requestId) return res.status(400).json({ error: "هذا العرض لا ينتمي لهذا الطلب" });
 
-    // Select this offer
-    await db.update(offersTable).set({ status: "selected" }).where(eq(offersTable.id, offerId));
-    // Reject others
-    await db.update(offersTable).set({ status: "rejected" }).where(and(eq(offersTable.requestId, requestId), eq(offersTable.status, "pending")));
+    // Reject all OTHER pending offers first, then select the chosen one
+    const pendingOthers = await db
+      .select({ id: offersTable.id, technicianId: offersTable.technicianId })
+      .from(offersTable)
+      .where(and(
+        eq(offersTable.requestId, requestId),
+        eq(offersTable.status, "pending"),
+        ne(offersTable.id, offerId),
+      ));
+
+    if (pendingOthers.length > 0) {
+      await db
+        .update(offersTable)
+        .set({ status: "rejected", updatedAt: new Date() })
+        .where(and(
+          eq(offersTable.requestId, requestId),
+          eq(offersTable.status, "pending"),
+          ne(offersTable.id, offerId),
+        ));
+    }
+
+    // Now select the chosen offer
+    await db
+      .update(offersTable)
+      .set({ status: "selected", updatedAt: new Date() })
+      .where(eq(offersTable.id, offerId));
 
     // Update request
     await db.update(serviceRequestsTable).set({
@@ -178,14 +206,27 @@ router.post("/requests/:requestId/offers/:offerId/select", authenticate, async (
       updatedAt: new Date(),
     }).where(eq(serviceRequestsTable.id, requestId));
 
-    // Notify technician
+    // Notify the selected technician
     await db.insert(notificationsTable).values({
       userId: offer.technicianId,
-      title: "تم اختيارك",
-      body: "تم اختيارك من قبل العميل لتنفيذ الطلب",
+      title: "🎉 تم اختيارك!",
+      body: "تم قبول عرضك من قبل العميل. يرجى التواصل مع العميل لبدء تنفيذ الطلب",
       type: "technician_selected",
       relatedId: requestId,
     });
+
+    // Notify rejected technicians
+    if (pendingOthers.length > 0) {
+      await db.insert(notificationsTable).values(
+        pendingOthers.map((o) => ({
+          userId: o.technicianId,
+          title: "تم اختيار فني آخر",
+          body: "للأسف، اختار العميل فنياً آخر لهذا الطلب",
+          type: "status_change" as const,
+          relatedId: requestId,
+        }))
+      );
+    }
 
     return res.json({ success: true });
   } catch (err) {

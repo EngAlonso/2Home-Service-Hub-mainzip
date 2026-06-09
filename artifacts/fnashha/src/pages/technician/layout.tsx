@@ -3,6 +3,7 @@ import { useAuth } from "@/contexts/auth-context";
 import { useLogout } from "@workspace/api-client-react";
 import { LayoutDashboard, Search, FileText, Wallet, User, HeadphonesIcon, LogOut, Wrench } from "lucide-react";
 import { cn } from "@/lib/utils";
+import NotificationBell from "@/components/notification-bell";
 
 const navItems = [
   { href: "/technician", icon: LayoutDashboard, label: "لوحة التحكم" },
@@ -43,10 +44,11 @@ export default function TechnicianLayout({ children }: { children: React.ReactNo
             <div className="w-10 h-10 rounded-full bg-primary/20 flex items-center justify-center">
               <User className="w-5 h-5 text-primary" />
             </div>
-            <div className="overflow-hidden">
+            <div className="overflow-hidden flex-1">
               <p className="font-semibold text-sm text-sidebar-foreground truncate">{currentUser?.fullName}</p>
               <p className="text-xs text-muted-foreground">فني</p>
             </div>
+            <NotificationBell />
           </div>
         </div>
 

@@ -46,17 +46,31 @@ router.get("/requests", authenticate, async (req, res) => {
     if (user.role === "customer") {
       conditions.push(eq(serviceRequestsTable.customerId, user.id));
     } else if (user.role === "technician") {
-      // Technician sees requests in their service/area
-      const [profile] = await db.select().from(technicianProfilesTable).where(eq(technicianProfilesTable.userId, user.id)).limit(1);
-      if (profile) {
-        const techAreas = await db.select({ areaId: technicianAreasTable.areaId }).from(technicianAreasTable).where(eq(technicianAreasTable.technicianId, profile.id));
-        const techServices = await db.select({ serviceId: technicianServicesTable.serviceId }).from(technicianServicesTable).where(eq(technicianServicesTable.technicianId, profile.id));
-        const areaIds = techAreas.map((a) => a.areaId);
-        const serviceIds = techServices.map((s) => s.serviceId);
+      // Only approved technicians can browse requests
+      const [profile] = await db
+        .select()
+        .from(technicianProfilesTable)
+        .where(eq(technicianProfilesTable.userId, user.id))
+        .limit(1);
 
-        if (areaIds.length > 0) conditions.push(inArray(serviceRequestsTable.areaId, areaIds));
-        if (serviceIds.length > 0) conditions.push(inArray(serviceRequestsTable.serviceId, serviceIds));
+      if (!profile || profile.approvalStatus !== "approved") {
+        return res.json({ data: [], total: 0, page: pageNum, limit: limitNum });
       }
+
+      const techAreas = await db
+        .select({ areaId: technicianAreasTable.areaId })
+        .from(technicianAreasTable)
+        .where(eq(technicianAreasTable.technicianId, profile.id));
+      const techServices = await db
+        .select({ serviceId: technicianServicesTable.serviceId })
+        .from(technicianServicesTable)
+        .where(eq(technicianServicesTable.technicianId, profile.id));
+
+      const areaIds = techAreas.map((a) => a.areaId);
+      const serviceIds = techServices.map((s) => s.serviceId);
+
+      if (areaIds.length > 0) conditions.push(inArray(serviceRequestsTable.areaId, areaIds));
+      if (serviceIds.length > 0) conditions.push(inArray(serviceRequestsTable.serviceId, serviceIds));
     }
 
     if (status) conditions.push(eq(serviceRequestsTable.status, status));
@@ -120,6 +134,68 @@ router.post("/requests", authenticate, async (req, res) => {
         status: "pending",
       })
       .returning();
+
+    // Notify all approved+active technicians who cover this area and service
+    try {
+      // Find all technician profiles that are approved and have this service
+      const matchingProfiles = await db
+        .select({ profileId: technicianServicesTable.technicianId })
+        .from(technicianServicesTable)
+        .where(eq(technicianServicesTable.serviceId, parseInt(serviceId)));
+
+      const profileIds = matchingProfiles.map((p) => p.profileId);
+
+      if (profileIds.length > 0) {
+        // Filter those profiles by area coverage
+        const areaMatches = await db
+          .select({ profileId: technicianAreasTable.technicianId })
+          .from(technicianAreasTable)
+          .where(and(
+            inArray(technicianAreasTable.technicianId, profileIds),
+            eq(technicianAreasTable.areaId, parseInt(areaId)),
+          ));
+
+        const qualifiedProfileIds = areaMatches.map((a) => a.profileId);
+
+        if (qualifiedProfileIds.length > 0) {
+          // Get the user IDs for these profiles — only approved profiles
+          const techProfiles = await db
+            .select({ userId: technicianProfilesTable.userId })
+            .from(technicianProfilesTable)
+            .where(and(
+              inArray(technicianProfilesTable.id, qualifiedProfileIds),
+              eq(technicianProfilesTable.approvalStatus, "approved"),
+            ));
+
+          const techUserIds = techProfiles.map((t) => t.userId);
+
+          if (techUserIds.length > 0) {
+            // Verify these users are active
+            const activeUsers = await db
+              .select({ id: usersTable.id })
+              .from(usersTable)
+              .where(and(
+                inArray(usersTable.id, techUserIds),
+                eq(usersTable.status, "active"),
+              ));
+
+            if (activeUsers.length > 0) {
+              await db.insert(notificationsTable).values(
+                activeUsers.map((u) => ({
+                  userId: u.id,
+                  title: "طلب خدمة جديد",
+                  body: `طلب جديد في منطقتك — ${description.slice(0, 80)}`,
+                  type: "new_request" as const,
+                  relatedId: request.id,
+                }))
+              );
+            }
+          }
+        }
+      }
+    } catch (notifErr) {
+      req.log.error({ notifErr }, "failed to send new_request notifications");
+    }
 
     return res.status(201).json(request);
   } catch (err) {

@@ -1,9 +1,10 @@
 import { Link, useLocation } from "wouter";
 import { useAuth } from "@/contexts/auth-context";
 import { useLogout } from "@workspace/api-client-react";
-import { LayoutDashboard, ClipboardList, PlusCircle, User, HeadphonesIcon, LogOut, Wrench, Bell } from "lucide-react";
+import { LayoutDashboard, ClipboardList, PlusCircle, User, HeadphonesIcon, LogOut, Wrench } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
+import NotificationBell from "@/components/notification-bell";
 
 const navItems = [
   { href: "/customer", icon: LayoutDashboard, label: "الرئيسية" },
@@ -46,10 +47,11 @@ export default function CustomerLayout({ children }: { children: React.ReactNode
             <div className="w-10 h-10 rounded-full bg-primary/20 flex items-center justify-center">
               <User className="w-5 h-5 text-primary" />
             </div>
-            <div className="overflow-hidden">
+            <div className="overflow-hidden flex-1">
               <p className="font-semibold text-sm text-sidebar-foreground truncate">{currentUser?.fullName}</p>
               <p className="text-xs text-muted-foreground">{currentUser?.mobile}</p>
             </div>
+            <NotificationBell />
           </div>
         </div>
 
