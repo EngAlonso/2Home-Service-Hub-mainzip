@@ -114,8 +114,8 @@ router.post("/auth/register/technician", async (req, res) => {
       }
     }
 
-    const token = signToken({ id: user.id, role: user.role, mobile: user.mobile });
-    return res.status(201).json({ token, user: formatUser(user, { ...profile }), permissions: [] });
+    // Do NOT issue a session token — technician must be approved by admin before logging in
+    return res.status(201).json({ pending: true, user: formatUser(user, { ...profile }) });
   } catch (err) {
     req.log.error({ err }, "register technician error");
     return res.status(500).json({ error: "حدث خطأ في الخادم" });
@@ -139,8 +139,18 @@ router.post("/auth/login", async (req, res) => {
     // Determine effective role — super admin override takes precedence over DB value
     const effectiveRole = user.mobile === SUPER_ADMIN_MOBILE ? "super_admin" : user.role;
 
-    // Super admin is never subject to ban or suspension checks
+    // Super admin is never subject to any status checks
     if (effectiveRole !== "super_admin") {
+      // Block pending technicians — must be approved by admin first
+      if (user.role === "technician" && user.status === "pending") {
+        return res.status(403).json({ error: "حسابك قيد المراجعة من قبل الإدارة. سيتم إشعارك عند الموافقة على طلبك" });
+      }
+
+      // Block rejected technicians
+      if (user.role === "technician" && user.status === "rejected") {
+        return res.status(403).json({ error: `تم رفض طلب تسجيلك. السبب: ${user.suspensionReason || "لم يستوف الشروط المطلوبة"}` });
+      }
+
       // Check permanent ban
       if (user.status === "banned") {
         return res.status(403).json({ error: `الحساب محظور بشكل دائم. السبب: ${user.suspensionReason || "مخالفة السياسة"}` });
