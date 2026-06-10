@@ -1,0 +1,2 @@
+- [Fnashha project overview](fnashha-overview.md) — Arabic home services platform: React+Vite frontend + Express/Drizzle API + PostgreSQL; pnpm monorepo.
+- [Fnashha point reservation system](fnashha-points.md) — Design: pointsBalance=total, reservedPoints=locked; available=total-reserved; deduct permanently at completion.

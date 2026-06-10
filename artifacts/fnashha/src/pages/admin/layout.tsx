@@ -4,7 +4,7 @@ import { useLogout } from "@workspace/api-client-react";
 import {
   LayoutDashboard, Users, Wrench, ClipboardList, Settings2,
   MapPin, DollarSign, Coins, HeadphonesIcon, BarChart2,
-  FileText, Users2, ScrollText, LogOut, Image
+  FileText, Users2, ScrollText, LogOut, Image, UserX
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -33,6 +33,7 @@ const navGroups: NavGroup[] = [
     items: [
       { href: "/admin/users", icon: Users, label: "العملاء", permission: "users.view" },
       { href: "/admin/technicians", icon: Wrench, label: "الفنيون", permission: "technicians.view" },
+      { href: "/admin/rejected-technicians", icon: UserX, label: "المرفوضون", permission: "technicians.view" },
     ],
   },
   {

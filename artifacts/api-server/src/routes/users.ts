@@ -10,7 +10,7 @@ import {
   areasTable,
   ratingsTable,
 } from "@workspace/db";
-import { eq, like, and, or, sql, avg, count } from "drizzle-orm";
+import { eq, like, and, or, sql, avg, count, desc } from "drizzle-orm";
 import { authenticate, requireRole } from "../middlewares/auth";
 
 const router = Router();
@@ -201,8 +201,59 @@ router.post("/technicians/:id/reject", authenticate, requireRole("admin", "super
   try {
     const id = parseInt(req.params["id"] as string);
     const { reason } = req.body;
-    await db.update(technicianProfilesTable).set({ approvalStatus: "rejected", rejectionReason: reason, updatedAt: new Date() }).where(eq(technicianProfilesTable.userId, id));
+    await db.update(technicianProfilesTable).set({
+      approvalStatus: "rejected",
+      rejectionReason: reason || "لم يستوف الشروط",
+      rejectedByAdminId: req.user!.id,
+      rejectedAt: new Date(),
+      updatedAt: new Date(),
+    } as any).where(eq(technicianProfilesTable.userId, id));
     await db.update(usersTable).set({ status: "rejected", updatedAt: new Date() }).where(eq(usersTable.id, id));
+    return res.json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ error: "حدث خطأ في الخادم" });
+  }
+});
+
+// GET /api/technicians/rejected
+router.get("/technicians/rejected", authenticate, requireRole("admin", "super_admin"), async (_req, res) => {
+  try {
+    const profiles = await db
+      .select({ profile: technicianProfilesTable, user: usersTable })
+      .from(technicianProfilesTable)
+      .leftJoin(usersTable, eq(technicianProfilesTable.userId, usersTable.id))
+      .where(eq(technicianProfilesTable.approvalStatus, "rejected"))
+      .orderBy(desc(technicianProfilesTable.updatedAt));
+    return res.json(profiles.map(({ profile, user }) => ({ ...profile, user: user ? formatUser(user) : null })));
+  } catch (err) {
+    return res.status(500).json({ error: "حدث خطأ في الخادم" });
+  }
+});
+
+// POST /api/technicians/:id/restore
+router.post("/technicians/:id/restore", authenticate, requireRole("admin", "super_admin"), async (req, res) => {
+  try {
+    const id = parseInt(req.params["id"] as string);
+    await db.update(technicianProfilesTable).set({
+      approvalStatus: "pending",
+      rejectionReason: null,
+      rejectedByAdminId: null,
+      rejectedAt: null,
+      updatedAt: new Date(),
+    } as any).where(eq(technicianProfilesTable.userId, id));
+    await db.update(usersTable).set({ status: "pending", updatedAt: new Date() }).where(eq(usersTable.id, id));
+    return res.json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ error: "حدث خطأ في الخادم" });
+  }
+});
+
+// DELETE /api/technicians/:id/permanent-delete
+router.delete("/technicians/:id/permanent-delete", authenticate, requireRole("super_admin"), async (req, res) => {
+  try {
+    const id = parseInt(req.params["id"] as string);
+    // Hard-delete: cascade will handle profile
+    await db.delete(usersTable).where(eq(usersTable.id, id));
     return res.json({ success: true });
   } catch (err) {
     return res.status(500).json({ error: "حدث خطأ في الخادم" });

@@ -10,7 +10,31 @@ import { authenticate } from "../middlewares/auth";
 
 const router = Router();
 
-// GET /api/requests/:requestId/offers
+// ─── Helper: release reserved points for a list of offers ─────────────────────
+async function releaseReservedForOffers(offers: Array<{ id: number; technicianId: number; reservedPoints: number }>) {
+  for (const offer of offers) {
+    if (offer.reservedPoints <= 0) continue;
+    const [profile] = await db
+      .select({ id: technicianProfilesTable.id, reservedPoints: technicianProfilesTable.reservedPoints })
+      .from(technicianProfilesTable)
+      .where(eq(technicianProfilesTable.userId, offer.technicianId))
+      .limit(1);
+    if (!profile) continue;
+    const newReserved = Math.max(0, profile.reservedPoints - offer.reservedPoints);
+    await db.update(technicianProfilesTable)
+      .set({ reservedPoints: newReserved, updatedAt: new Date() })
+      .where(eq(technicianProfilesTable.id, profile.id));
+  }
+}
+
+// ─── Helper: calculate required points for a commission ───────────────────────
+function calcRequiredPoints(commission: { type: string; value: string } | undefined, laborPrice: number): number {
+  if (!commission) return 0;
+  if (commission.type === "fixed") return parseFloat(commission.value);
+  return Math.ceil((laborPrice * parseFloat(commission.value)) / 100);
+}
+
+// ─── GET /api/requests/:requestId/offers ──────────────────────────────────────
 router.get("/requests/:requestId/offers", authenticate, async (req, res) => {
   try {
     const requestId = parseInt(req.params["requestId"] as string);
@@ -23,7 +47,12 @@ router.get("/requests/:requestId/offers", authenticate, async (req, res) => {
     const result = await Promise.all(
       offers.map(async (offer) => {
         const [tech] = await db
-          .select({ id: usersTable.id, fullName: usersTable.fullName, profileImage: usersTable.profileImage, mobile: usersTable.mobile })
+          .select({
+            id: usersTable.id,
+            fullName: usersTable.fullName,
+            profileImage: usersTable.profileImage,
+            mobile: usersTable.mobile,
+          })
           .from(usersTable)
           .where(eq(usersTable.id, offer.technicianId))
           .limit(1);
@@ -33,13 +62,21 @@ router.get("/requests/:requestId/offers", authenticate, async (req, res) => {
           .from(ratingsTable)
           .where(eq(ratingsTable.technicianId, offer.technicianId));
 
+        const laborPrice = parseFloat(offer.price as string);
+        const sparePartsPrice = offer.spareParts ? parseFloat(offer.spareParts as string) : 0;
+
         return {
           ...offer,
-          technician: tech ? {
-            ...tech,
-            averageRating: parseFloat(ratingStats[0]?.avg ?? "0"),
-            reviewCount: ratingStats[0]?.count ?? 0,
-          } : null,
+          price: laborPrice,
+          spareParts: sparePartsPrice,
+          totalPrice: laborPrice + sparePartsPrice,
+          technician: tech
+            ? {
+                ...tech,
+                averageRating: parseFloat(ratingStats[0]?.avg ?? "0"),
+                reviewCount: ratingStats[0]?.count ?? 0,
+              }
+            : null,
         };
       })
     );
@@ -51,14 +88,13 @@ router.get("/requests/:requestId/offers", authenticate, async (req, res) => {
   }
 });
 
-// POST /api/requests/:requestId/offers
+// ─── POST /api/requests/:requestId/offers ─────────────────────────────────────
 router.post("/requests/:requestId/offers", authenticate, async (req, res) => {
   try {
     if (req.user!.role !== "technician") {
       return res.status(403).json({ error: "الفنيون فقط يمكنهم تقديم عروض" });
     }
 
-    // Only approved technicians can submit offers
     const [profile] = await db
       .select()
       .from(technicianProfilesTable)
@@ -71,10 +107,15 @@ router.post("/requests/:requestId/offers", authenticate, async (req, res) => {
     }
 
     const requestId = parseInt(req.params["requestId"] as string);
-    const { price, notes } = req.body;
-    if (!price) return res.status(400).json({ error: "السعر مطلوب" });
+    const { price, spareParts, notes } = req.body;
+    if (!price) return res.status(400).json({ error: "سعر الخدمة مطلوب" });
 
-    // Check if already submitted
+    const laborPrice = parseFloat(price);
+    if (isNaN(laborPrice) || laborPrice <= 0) {
+      return res.status(400).json({ error: "سعر الخدمة يجب أن يكون أكبر من صفر" });
+    }
+
+    // Prevent duplicate offer on the same request
     const existing = await db
       .select()
       .from(offersTable)
@@ -82,49 +123,60 @@ router.post("/requests/:requestId/offers", authenticate, async (req, res) => {
       .limit(1);
     if (existing.length > 0) return res.status(400).json({ error: "لقد قدمت عرضاً لهذا الطلب مسبقاً" });
 
-    // Get the request
     const [request] = await db.select().from(serviceRequestsTable).where(eq(serviceRequestsTable.id, requestId)).limit(1);
     if (!request) return res.status(404).json({ error: "الطلب غير موجود" });
 
-    // Get commission for this request
-    const commissions = await db
+    if (!["pending", "offers_received"].includes(request.status)) {
+      return res.status(400).json({ error: "لا يمكن تقديم عرض على هذا الطلب بعد الآن" });
+    }
+
+    // Commission is on LABOR cost only (not spare parts)
+    const [commission] = await db
       .select()
       .from(commissionsTable)
       .where(eq(commissionsTable.serviceId, request.serviceId))
       .limit(1);
 
-    const commission = commissions[0];
-    let requiredPoints = 0;
-    if (commission) {
-      if (commission.type === "fixed") {
-        requiredPoints = parseFloat(commission.value);
-      } else {
-        requiredPoints = Math.ceil((parseFloat(price) * parseFloat(commission.value)) / 100);
-      }
-    }
+    const requiredPoints = calcRequiredPoints(commission, laborPrice);
 
-    if (profile.pointsBalance < requiredPoints) {
+    // Available balance = total balance – already reserved
+    const availableBalance = profile.pointsBalance - profile.reservedPoints;
+    if (availableBalance < requiredPoints) {
       return res.status(400).json({
-        error: `رصيد النقاط غير كافٍ. مطلوب ${requiredPoints} نقطة، رصيدك الحالي ${profile.pointsBalance} نقطة`
+        error: `رصيد النقاط الحالي لا يكفي لتقديم عرض سعر. الرصيد المتاح: ${availableBalance} نقطة، مطلوب: ${requiredPoints} نقطة`,
       });
     }
 
+    // Reserve points immediately
+    await db
+      .update(technicianProfilesTable)
+      .set({ reservedPoints: profile.reservedPoints + requiredPoints, updatedAt: new Date() })
+      .where(eq(technicianProfilesTable.id, profile.id));
+
     const [offer] = await db
       .insert(offersTable)
-      .values({ requestId, technicianId: req.user!.id, price: price.toString(), notes, status: "pending" })
+      .values({
+        requestId,
+        technicianId: req.user!.id,
+        price: laborPrice.toString(),
+        spareParts: spareParts ? parseFloat(spareParts).toString() : null,
+        notes,
+        status: "pending",
+        reservedPoints: requiredPoints,
+      })
       .returning();
 
-    // Update request status
+    // Update request status to offers_received
     await db
       .update(serviceRequestsTable)
       .set({ status: "offers_received", updatedAt: new Date() })
       .where(eq(serviceRequestsTable.id, requestId));
 
-    // Notify customer of new offer
+    // Notify customer
     await db.insert(notificationsTable).values({
       userId: request.customerId,
       title: "عرض سعر جديد",
-      body: `قدّم فني عرض سعر جديد على طلبك بقيمة ${price} جنيه`,
+      body: `قدّم فني عرض سعر جديد على طلبك بقيمة ${laborPrice} جنيه${spareParts ? ` + ${spareParts} جنيه قطع غيار` : ""}`,
       type: "new_offer",
       relatedId: requestId,
     });
@@ -136,26 +188,90 @@ router.post("/requests/:requestId/offers", authenticate, async (req, res) => {
   }
 });
 
-// PATCH /api/requests/:requestId/offers/:offerId
+// ─── PATCH /api/requests/:requestId/offers/:offerId ───────────────────────────
 router.patch("/requests/:requestId/offers/:offerId", authenticate, async (req, res) => {
   try {
+    const requestId = parseInt(req.params["requestId"] as string);
     const offerId = parseInt(req.params["offerId"] as string);
-    const { price, notes } = req.body;
+    const { price, spareParts, notes } = req.body;
+
+    const [request] = await db.select().from(serviceRequestsTable).where(eq(serviceRequestsTable.id, requestId)).limit(1);
+    if (!request) return res.status(404).json({ error: "الطلب غير موجود" });
+
+    // Lock editing after technician is selected
+    if (!["pending", "offers_received"].includes(request.status)) {
+      return res.status(403).json({ error: "لا يمكن تعديل العرض بعد اختيار الفني" });
+    }
+
     const [offer] = await db
-      .update(offersTable)
-      .set({ price: price?.toString(), notes, updatedAt: new Date() })
+      .select()
+      .from(offersTable)
       .where(and(eq(offersTable.id, offerId), eq(offersTable.technicianId, req.user!.id)))
-      .returning();
+      .limit(1);
     if (!offer) return res.status(404).json({ error: "العرض غير موجود" });
-    return res.json(offer);
+
+    const updates: Record<string, any> = { updatedAt: new Date() };
+    if (notes !== undefined) updates.notes = notes;
+    if (spareParts !== undefined) updates.spareParts = spareParts ? parseFloat(spareParts).toString() : null;
+
+    // If price changed, recalculate point reservation
+    if (price !== undefined) {
+      const newLaborPrice = parseFloat(price);
+      if (isNaN(newLaborPrice) || newLaborPrice <= 0) {
+        return res.status(400).json({ error: "سعر الخدمة يجب أن يكون أكبر من صفر" });
+      }
+
+      const [commission] = await db
+        .select()
+        .from(commissionsTable)
+        .where(eq(commissionsTable.serviceId, request.serviceId))
+        .limit(1);
+
+      const newRequired = calcRequiredPoints(commission, newLaborPrice);
+      const oldRequired = offer.reservedPoints;
+      const diff = newRequired - oldRequired;
+
+      if (diff !== 0) {
+        const [profile] = await db
+          .select()
+          .from(technicianProfilesTable)
+          .where(eq(technicianProfilesTable.userId, req.user!.id))
+          .limit(1);
+
+        if (!profile) return res.status(404).json({ error: "الفني غير موجود" });
+
+        if (diff > 0) {
+          const available = profile.pointsBalance - profile.reservedPoints;
+          if (available < diff) {
+            return res.status(400).json({ error: `رصيد النقاط غير كافٍ لزيادة السعر. مطلوب ${diff} نقطة إضافية، المتاح: ${available}` });
+          }
+        }
+
+        await db
+          .update(technicianProfilesTable)
+          .set({ reservedPoints: profile.reservedPoints + diff, updatedAt: new Date() })
+          .where(eq(technicianProfilesTable.id, profile.id));
+
+        updates.reservedPoints = newRequired;
+      }
+
+      updates.price = newLaborPrice.toString();
+    }
+
+    const [updated] = await db
+      .update(offersTable)
+      .set(updates as any)
+      .where(eq(offersTable.id, offerId))
+      .returning();
+
+    return res.json(updated);
   } catch (err) {
     req.log.error({ err });
     return res.status(500).json({ error: "حدث خطأ في الخادم" });
   }
 });
 
-// POST /api/requests/:requestId/offers/:offerId/select
-// Client manually selects ONE offer — all other pending offers are auto-rejected
+// ─── POST /api/requests/:requestId/offers/:offerId/select ─────────────────────
 router.post("/requests/:requestId/offers/:offerId/select", authenticate, async (req, res) => {
   try {
     if (req.user!.role !== "customer") return res.status(403).json({ error: "العملاء فقط يمكنهم اختيار الفني" });
@@ -171,9 +287,13 @@ router.post("/requests/:requestId/offers/:offerId/select", authenticate, async (
     if (!offer) return res.status(404).json({ error: "العرض غير موجود" });
     if (offer.requestId !== requestId) return res.status(400).json({ error: "هذا العرض لا ينتمي لهذا الطلب" });
 
-    // Reject all OTHER pending offers first, then select the chosen one
+    // Get all other pending offers to reject + release their reserved points
     const pendingOthers = await db
-      .select({ id: offersTable.id, technicianId: offersTable.technicianId })
+      .select({
+        id: offersTable.id,
+        technicianId: offersTable.technicianId,
+        reservedPoints: offersTable.reservedPoints,
+      })
       .from(offersTable)
       .where(and(
         eq(offersTable.requestId, requestId),
@@ -181,6 +301,7 @@ router.post("/requests/:requestId/offers/:offerId/select", authenticate, async (
         ne(offersTable.id, offerId),
       ));
 
+    // Reject other offers
     if (pendingOthers.length > 0) {
       await db
         .update(offersTable)
@@ -190,23 +311,26 @@ router.post("/requests/:requestId/offers/:offerId/select", authenticate, async (
           eq(offersTable.status, "pending"),
           ne(offersTable.id, offerId),
         ));
+
+      // Release their reserved points
+      await releaseReservedForOffers(pendingOthers);
     }
 
-    // Now select the chosen offer
-    await db
-      .update(offersTable)
+    // Select the winning offer (do NOT deduct yet — deducted at completion)
+    await db.update(offersTable)
       .set({ status: "selected", updatedAt: new Date() })
       .where(eq(offersTable.id, offerId));
 
-    // Update request
+    const totalAgreedPrice = parseFloat(offer.price as string) + (offer.spareParts ? parseFloat(offer.spareParts as string) : 0);
+
     await db.update(serviceRequestsTable).set({
       status: "technician_selected",
       selectedTechnicianId: offer.technicianId,
-      agreedPrice: offer.price,
+      agreedPrice: totalAgreedPrice.toString(),
       updatedAt: new Date(),
     }).where(eq(serviceRequestsTable.id, requestId));
 
-    // Notify the selected technician
+    // Notify selected technician
     await db.insert(notificationsTable).values({
       userId: offer.technicianId,
       title: "🎉 تم اختيارك!",
@@ -221,7 +345,7 @@ router.post("/requests/:requestId/offers/:offerId/select", authenticate, async (
         pendingOthers.map((o) => ({
           userId: o.technicianId,
           title: "تم اختيار فني آخر",
-          body: "للأسف، اختار العميل فنياً آخر لهذا الطلب",
+          body: "للأسف، اختار العميل فنياً آخر لهذا الطلب. تم استرداد نقاطك المحجوزة",
           type: "status_change" as const,
           relatedId: requestId,
         }))

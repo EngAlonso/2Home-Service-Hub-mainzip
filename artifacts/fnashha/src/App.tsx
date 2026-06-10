@@ -46,6 +46,7 @@ import AdminCms from "@/pages/admin/cms";
 import AdminBanners from "@/pages/admin/banners";
 import AdminStaff from "@/pages/admin/staff";
 import AdminLogs from "@/pages/admin/logs";
+import AdminRejectedTechnicians from "@/pages/admin/rejected-technicians";
 
 import NotFound from "@/pages/not-found";
 
@@ -365,6 +366,15 @@ function Router() {
           <ProtectedAdmin>
             <AdminLayout>
               <AdminLogs />
+            </AdminLayout>
+          </ProtectedAdmin>
+        )}
+      </Route>
+      <Route path="/admin/rejected-technicians">
+        {() => (
+          <ProtectedAdmin>
+            <AdminLayout>
+              <AdminRejectedTechnicians />
             </AdminLayout>
           </ProtectedAdmin>
         )}
